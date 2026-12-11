@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 
@@ -12,40 +13,14 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, unquote, urlparse
 
 
-OUTPUT_DIR = Path("processed_videos")
+# This folder contains ONLY subtitle files. Original videos are never renamed,
+# converted, or copied into the artifact.
+OUTPUT_DIR = Path("processed_subtitles")
 MAX_NESTED_ZIP_DEPTH = 4
+WHISPER_MODEL_SIZE = "small"  # Set WHISPER_MODEL=base in the workflow for faster processing.
+TRANSLATION_RETRIES = 3
 
-
-# =====================================
-# SEASON & EPISODE DETECTOR
-# =====================================
-
-def detect_episode(filename):
-
-    text = str(filename).replace("\\", "/")
-
-    patterns = [
-        r"(?<![A-Za-z0-9])S(\d{1,3})[ ._-]*E(\d{1,3})(?!\d)",
-        r"\bSeason[ ._-]*(\d{1,3})\D+Episode[ ._-]*(\d{1,3})\b",
-        r"(?<!\d)(\d{1,3})x(\d{1,3})(?!\d)",
-    ]
-
-    for pattern in patterns:
-
-        match = re.search(
-            pattern,
-            text,
-            re.IGNORECASE
-        )
-
-        if match:
-
-            season = int(match.group(1))
-            episode = int(match.group(2))
-
-            return f"S{season:02d}E{episode:02d}"
-
-    return None
+_whisper_model = None
 
 
 # =====================================
@@ -53,42 +28,25 @@ def detect_episode(filename):
 # =====================================
 
 def get_download_filename(response):
-
-    disposition = response.headers.get(
-        "Content-Disposition", ""
-    )
+    disposition = response.headers.get("Content-Disposition", "")
 
     if not disposition:
-
-        query = parse_qs(
-            urlparse(response.geturl()).query
-        )
-
-        values = query.get(
-            "response-content-disposition", []
-        )
-
+        query = parse_qs(urlparse(response.geturl()).query)
+        values = query.get("response-content-disposition", [])
         if values:
             disposition = values[0]
 
     if disposition:
-
         message = Message()
-
         message["Content-Disposition"] = disposition
-
         filename = message.get_filename()
-
         if filename:
-
             filename = unquote(filename).replace("\\", "/")
-
             return PurePosixPath(filename).name
 
     url_name = PurePosixPath(
         unquote(urlparse(response.geturl()).path)
     ).name
-
     return url_name or "downloaded_file.bin"
 
 
@@ -97,78 +55,43 @@ def get_download_filename(response):
 # =====================================
 
 def download_file(url, destination):
-
     parsed = urlparse(url)
-
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-
-        raise ValueError(
-            "Invalid URL: only full HTTP/HTTPS links are supported"
-        )
+        raise ValueError("Invalid URL: only full HTTP/HTTPS links are supported")
 
     print(f"\n[DOWNLOAD] {url.split('?')[0]}")
-
     request = urllib.request.Request(
         url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (compatible; Epdo/1.0)"
-        }
+        headers={"User-Agent": "Mozilla/5.0 (compatible; Epdo/2.0)"},
     )
 
-    with urllib.request.urlopen(
-        request,
-        timeout=180
-    ) as response:
-
+    with urllib.request.urlopen(request, timeout=180) as response:
         filename = get_download_filename(response)
-
-        content_type = response.headers.get(
-            "Content-Type", ""
-        )
-
+        content_type = response.headers.get("Content-Type", "")
         with open(destination, "wb") as output:
-
-            shutil.copyfileobj(
-                response,
-                output,
-                length=1024 * 1024
-            )
+            shutil.copyfileobj(response, output, length=1024 * 1024)
 
     if not destination.exists() or destination.stat().st_size == 0:
-
         raise ValueError("Download returned an empty file")
 
     print(f"[DOWNLOAD] Completed: {filename}")
-
     print(f"[DOWNLOAD] Content-Type: {content_type or 'unknown'}")
-
     print(f"[DOWNLOAD] Size: {destination.stat().st_size:,} bytes")
-
     return filename
 
 
 # =====================================
-# ADVANCED VIDEO DETECTION ENGINE
+# VIDEO DETECTION
 # =====================================
 
 def is_video_file(path):
-
     path = Path(path)
-
     if not path.is_file() or path.stat().st_size == 0:
-
-        print("[DETECT] File is missing or empty")
-
         return False
 
     ffprobe = shutil.which("ffprobe")
-    ffmpeg = shutil.which("ffmpeg")
-
-    if not ffprobe or not ffmpeg:
-
-        raise RuntimeError(
-            "FFmpeg/FFprobe is not installed. Check process.yml."
-        )
+    if not ffprobe:
+        raise RuntimeError("FFprobe is not installed. Check process.yml.")
 
     command = [
         ffprobe,
@@ -177,326 +100,293 @@ def is_video_file(path):
         "-analyzeduration", "100M",
         "-show_entries", "stream=codec_type",
         "-of", "json",
-        str(path)
+        str(path),
     ]
 
-    probe_error = ""
-
     try:
-
         result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=180
+            command, capture_output=True, text=True, timeout=180
         )
-
-        probe_error = result.stderr.strip()
-
-        if result.stdout.strip():
-
+        if result.returncode == 0 and result.stdout.strip():
             data = json.loads(result.stdout)
-
-            streams = data.get("streams", [])
-
-            if any(
+            return any(
                 stream.get("codec_type") == "video"
-                for stream in streams
-            ):
-
-                print("[DETECT] FFprobe found a video stream")
-
-                return True
-
+                for stream in data.get("streams", [])
+            )
     except subprocess.TimeoutExpired:
-
-        probe_error = "FFprobe timed out"
-
+        print(f"[DETECT] FFprobe timed out: {path.name}")
     except json.JSONDecodeError:
-
-        probe_error = "FFprobe returned unreadable stream information"
-
-    # Fallback video detection using FFmpeg
-
-    fallback_command = [
-        ffmpeg,
-        "-hide_banner",
-        "-v", "error",
-        "-i", str(path),
-        "-map", "0:v:0",
-        "-frames:v", "1",
-        "-f", "null",
-        "-"
-    ]
-
-    try:
-
-        fallback = subprocess.run(
-            fallback_command,
-            capture_output=True,
-            text=True,
-            timeout=180
-        )
-
-        if fallback.returncode == 0:
-
-            print("[DETECT] FFmpeg successfully decoded a video frame")
-
-            return True
-
-        fallback_error = fallback.stderr.strip()
-
-    except subprocess.TimeoutExpired:
-
-        fallback_error = "FFmpeg video check timed out"
-
-    if probe_error:
-
-        print(f"[FFPROBE DETAILS] {probe_error[-1200:]}")
-
-    if fallback_error:
-
-        print(f"[FFMPEG DETAILS] {fallback_error[-1200:]}")
-
-    print("[DETECT] No readable video stream found")
+        print(f"[DETECT] FFprobe returned invalid JSON: {path.name}")
 
     return False
 
 
 # =====================================
-# UNIQUE OUTPUT NAME GENERATOR
+# WHISPER MODEL
 # =====================================
 
-def make_output_name(episode, used_names):
+def get_whisper_model():
+    global _whisper_model
+    if _whisper_model is None:
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError as error:
+            raise RuntimeError(
+                "faster-whisper is missing. Install it in process.yml before running main.py."
+            ) from error
 
-    filename = f"{episode}.mp4"
-
-    counter = 2
-
-    while filename.lower() in used_names:
-
-        filename = f"{episode}_{counter}.mp4"
-
-        counter += 1
-
-    used_names.add(filename.lower())
-
-    return filename
-
-
-# =====================================
-# VIDEO CONVERSION ENGINE
-# =====================================
-
-def convert_video(source, original_name, used_names):
-
-    if not is_video_file(source):
-
-        print(f"[SKIP] Not a readable video: {original_name}")
-
-        return False
-
-    episode = detect_episode(original_name)
-
-    if not episode:
-
-        print(
-            f"[SKIP] Video found, but Season/Episode number was not found: {original_name}"
+        import os
+        model_size = os.getenv("WHISPER_MODEL", WHISPER_MODEL_SIZE)
+        cpu_threads = int(os.getenv("WHISPER_CPU_THREADS", "2"))
+        print(f"[WHISPER] Loading model: {model_size}")
+        _whisper_model = WhisperModel(
+            model_size,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=cpu_threads,
+            num_workers=1,
         )
+        print("[WHISPER] Model ready")
+    return _whisper_model
 
-        return False
 
-    ffmpeg = shutil.which("ffmpeg")
+# =====================================
+# SUBTITLE HELPERS
+# =====================================
 
-    if not ffmpeg:
-
-        raise RuntimeError("FFmpeg executable not found")
-
-    output_name = make_output_name(
-        episode,
-        used_names
+def srt_timestamp(seconds):
+    milliseconds_total = max(0, int(round(float(seconds) * 1000)))
+    hours, remainder = divmod(milliseconds_total, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    seconds_part, milliseconds = divmod(remainder, 1000)
+    return (
+        f"{hours:02d}:{minutes:02d}:{seconds_part:02d},"
+        f"{milliseconds:03d}"
     )
 
-    output_path = OUTPUT_DIR / output_name
 
-    print(f"[CONVERT] {original_name} -> {output_name}")
+def write_srt(path, segments):
+    with open(path, "w", encoding="utf-8-sig", newline="\n") as output:
+        for index, segment in enumerate(segments, start=1):
+            start = srt_timestamp(segment["start"])
+            end = srt_timestamp(max(segment["end"], segment["start"] + 0.05))
+            text = str(segment["text"]).strip()
+            output.write(f"{index}\n{start} --> {end}\n{text}\n\n")
 
-    command = [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel", "error",
-        "-y",
 
-        "-i", str(source),
+def safe_video_stem(original_name):
+    basename = PurePosixPath(str(original_name).replace("\\", "/")).name
+    stem = Path(basename).stem
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem).strip(" .")
+    return stem or "video"
 
-        "-map", "0:v:0",
-        "-map", "0:a?",
 
-        "-sn",
-        "-dn",
+def make_unique_stem(stem, used_stems):
+    candidate = stem
+    counter = 2
+    while candidate.casefold() in used_stems:
+        candidate = f"{stem}_{counter}"
+        counter += 1
+    used_stems.add(candidate.casefold())
+    return candidate
 
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
 
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "22",
-        "-pix_fmt", "yuv420p",
+# =====================================
+# ORIGINAL-LANGUAGE TRANSCRIPTION
+# =====================================
 
-        "-c:a", "aac",
-        "-b:a", "160k",
+def transcribe_video(video_path):
+    model = get_whisper_model()
+    print(f"[TRANSCRIBE] Starting: {video_path.name}")
 
-        "-map_metadata", "-1",
-        "-map_chapters", "-1",
+    segments_iter, info = model.transcribe(
+        str(video_path),
+        beam_size=5,
+        vad_filter=True,
+        condition_on_previous_text=True,
+    )
 
-        "-movflags", "+faststart",
+    segments = []
+    for segment in segments_iter:
+        text = (segment.text or "").strip()
+        if not text:
+            continue
+        start = max(0.0, float(segment.start))
+        end = max(start + 0.05, float(segment.end))
+        segments.append({"start": start, "end": end, "text": text})
 
-        str(output_path)
-    ]
+    language = getattr(info, "language", None) or "und"
+    language = re.sub(r"[^a-z0-9_-]", "", language.lower()) or "und"
 
+    if not segments:
+        raise RuntimeError("Whisper could not detect any speech in this video")
+
+    print(
+        f"[TRANSCRIBE] Done: {len(segments)} subtitle lines; "
+        f"detected language={language}"
+    )
+    return segments, language
+
+
+# =====================================
+# BANGLA TRANSLATION
+# =====================================
+
+def translate_to_bangla(segments):
     try:
+        from deep_translator import GoogleTranslator
+    except ImportError as error:
+        raise RuntimeError(
+            "deep-translator is missing. Install it in process.yml before running main.py."
+        ) from error
 
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=6 * 60 * 60
+    translator = GoogleTranslator(source="auto", target="bn")
+    translated_segments = []
+    failed_translations = 0
+    total = len(segments)
+
+    for index, segment in enumerate(segments, start=1):
+        source_text = segment["text"]
+        translated_text = None
+
+        for attempt in range(1, TRANSLATION_RETRIES + 1):
+            try:
+                translated_text = translator.translate(source_text)
+                if translated_text and translated_text.strip():
+                    break
+                translated_text = None
+            except Exception as error:
+                print(
+                    f"[TRANSLATE] Attempt {attempt}/{TRANSLATION_RETRIES} "
+                    f"failed for line {index}: {error}"
+                )
+                time.sleep(attempt * 1.5)
+
+        if not translated_text:
+            # Keep timings and subtitle count intact; clearly report any line
+            # that the translation service could not translate.
+            translated_text = source_text
+            failed_translations += 1
+
+        translated_segments.append(
+            {
+                "start": segment["start"],
+                "end": segment["end"],
+                "text": translated_text.strip(),
+            }
         )
 
-        if (
-            result.returncode != 0
-            or not output_path.exists()
-            or output_path.stat().st_size == 0
-        ):
+        if index % 25 == 0 or index == total:
+            print(f"[TRANSLATE] {index}/{total} subtitle lines processed")
 
-            details = (
-                result.stderr or "FFmpeg failed without an error message"
-            )[-3000:]
+        # Small pause helps reduce the chance of being rate-limited.
+        time.sleep(0.15)
 
-            raise RuntimeError(details)
+    return translated_segments, failed_translations
 
-        print(
-            f"[SUCCESS] Created {output_name} "
-            f"({output_path.stat().st_size:,} bytes)"
-        )
 
+# =====================================
+# PROCESS ONE VIDEO: OUTPUT SUBTITLES ONLY
+# =====================================
+
+def process_video(video_path, original_name, used_stems):
+    if not is_video_file(video_path):
+        print(f"[SKIP] Not a readable video: {original_name}")
+        return False
+
+    stem = make_unique_stem(safe_video_stem(original_name), used_stems)
+    original_segments, language = transcribe_video(video_path)
+
+    # The original-language file uses the detected language code, e.g. .en.srt,
+    # .ja.srt or .es.srt. It is not falsely labelled English when it is not.
+    original_subtitle = OUTPUT_DIR / f"{stem}.{language}.srt"
+    write_srt(original_subtitle, original_segments)
+    print(f"[SUCCESS] Original-language subtitle: {original_subtitle.name}")
+
+    # If the audio is already Bengali, that file is also the Bengali subtitle.
+    if language == "bn":
+        print("[INFO] Source language is Bengali; no duplicate Bengali file needed")
         return True
 
-    except Exception:
+    bangla_segments, failed = translate_to_bangla(original_segments)
+    bangla_subtitle = OUTPUT_DIR / f"{stem}.bn.srt"
+    write_srt(bangla_subtitle, bangla_segments)
+    print(f"[SUCCESS] Bangla subtitle: {bangla_subtitle.name}")
 
-        if output_path.exists():
+    if failed:
+        print(
+            f"[WARNING] {failed} of {len(original_segments)} lines could not be "
+            "translated; those lines remain in the original language."
+        )
 
-            output_path.unlink()
-
-        used_names.discard(output_name.lower())
-
-        raise
+    return True
 
 
 # =====================================
 # ZIP PROCESSING ENGINE
 # =====================================
 
-def process_zip(
-    zip_path,
-    used_names,
-    temp_dir,
-    depth=0
-):
-
+def process_zip(zip_path, used_stems, temp_dir, stats, depth=0):
     if not zipfile.is_zipfile(zip_path):
-
         return False
 
     if depth > MAX_NESTED_ZIP_DEPTH:
-
         print("[SKIP] Nested ZIP depth limit reached")
-
         return True
 
     print(f"[TYPE] ZIP archive detected (level {depth + 1})")
 
     try:
-
         with zipfile.ZipFile(zip_path, "r") as archive:
-
-            for index, info in enumerate(
-                archive.infolist(),
-                start=1
-            ):
-
+            for index, info in enumerate(archive.infolist(), start=1):
                 if info.is_dir():
-
                     continue
 
                 member_name = info.filename.replace("\\", "/")
-
-                suffix = Path(
-                    PurePosixPath(member_name).name
-                ).suffix[:16]
-
+                suffix = Path(PurePosixPath(member_name).name).suffix[:16]
                 temp_file = tempfile.NamedTemporaryFile(
                     prefix=f"epdo_member_{depth}_{index}_",
                     suffix=suffix,
                     dir=temp_dir,
-                    delete=False
+                    delete=False,
                 )
-
                 member_path = Path(temp_file.name)
-
                 temp_file.close()
 
                 try:
-
                     with archive.open(info, "r") as source:
-
                         with open(member_path, "wb") as target:
-
-                            shutil.copyfileobj(
-                                source,
-                                target,
-                                length=1024 * 1024
-                            )
-
-                    # Detect nested ZIP
+                            shutil.copyfileobj(source, target, length=1024 * 1024)
 
                     if process_zip(
-                        member_path,
-                        used_names,
-                        temp_dir,
-                        depth + 1
+                        member_path, used_stems, temp_dir, stats, depth + 1
                     ):
-
                         continue
 
-                    # Process video
-
-                    convert_video(
-                        member_path,
-                        member_name,
-                        used_names
-                    )
+                    try:
+                        if process_video(member_path, member_name, used_stems):
+                            stats["videos"] += 1
+                        else:
+                            stats["skipped"] += 1
+                    except Exception as error:
+                        stats["failed"] += 1
+                        print(f"[ERROR] Video {member_name}: {error}")
 
                 except (
                     RuntimeError,
                     OSError,
                     zipfile.BadZipFile,
-                    NotImplementedError
+                    NotImplementedError,
                 ) as error:
-
-                    print(
-                        f"[SKIP] {member_name}: {error}"
-                    )
-
+                    stats["failed"] += 1
+                    print(f"[SKIP] {member_name}: {error}")
                 finally:
-
                     if member_path.exists():
-
                         member_path.unlink()
 
     except zipfile.BadZipFile as error:
-
         print(f"[ERROR] Could not read ZIP archive: {error}")
-
+        stats["failed"] += 1
         return False
 
     return True
@@ -507,19 +397,12 @@ def process_zip(
 # =====================================
 
 def parse_urls(arguments):
-
     urls = []
-
     for argument in arguments:
-
         for line in argument.splitlines():
-
             line = line.strip()
-
             if line and not line.startswith("#"):
-
                 urls.append(line)
-
     return urls
 
 
@@ -528,102 +411,61 @@ def parse_urls(arguments):
 # =====================================
 
 def main():
-
     urls = parse_urls(sys.argv[1:])
-
     if not urls:
-
         print("[ERROR] No download URLs provided")
-
         sys.exit(1)
 
     if OUTPUT_DIR.exists():
-
         shutil.rmtree(OUTPUT_DIR)
-
     OUTPUT_DIR.mkdir(parents=True)
 
-    used_names = set()
+    used_stems = set()
+    stats = {"videos": 0, "failed": 0, "skipped": 0}
 
-    failed_links = 0
-
-    with tempfile.TemporaryDirectory(
-        prefix="epdo_"
-    ) as temp:
-
+    with tempfile.TemporaryDirectory(prefix="epdo_") as temp:
         temp_dir = Path(temp)
 
         for index, url in enumerate(urls, start=1):
-
-            print(
-                f"\n========== LINK {index}/{len(urls)} =========="
-            )
-
+            print(f"\n========== LINK {index}/{len(urls)} ==========")
             downloaded = temp_dir / f"download_{index}.bin"
 
             try:
+                filename = download_file(url, downloaded)
 
-                filename = download_file(
-                    url,
-                    downloaded
-                )
-
-                # ZIP Detection
-
-                if process_zip(
-                    downloaded,
-                    used_names,
-                    temp_dir
-                ):
-
+                if process_zip(downloaded, used_stems, temp_dir, stats):
                     continue
 
-                # Direct Video Detection + Conversion
-
-                if not convert_video(
-                    downloaded,
-                    filename,
-                    used_names
-                ):
-
-                    failed_links += 1
+                try:
+                    if process_video(downloaded, filename, used_stems):
+                        stats["videos"] += 1
+                    else:
+                        stats["skipped"] += 1
+                except Exception as error:
+                    stats["failed"] += 1
+                    print(f"[ERROR] {filename}: {error}")
 
             except Exception as error:
+                stats["failed"] += 1
+                print(f"[ERROR] Link {index}: {error}")
 
-                print(
-                    f"[ERROR] Link {index}: {error}"
-                )
-
-                failed_links += 1
-
-    output_files = sorted(
-        OUTPUT_DIR.glob("*.mp4")
-    )
+    subtitle_files = sorted(OUTPUT_DIR.glob("*.srt"))
 
     print("\n========== FINAL REPORT ==========")
-
     print(f"Total URLs: {len(urls)}")
-
-    print(f"MP4 Created: {len(output_files)}")
-
-    print(f"Failed/Skipped links or files: {failed_links}")
-
+    print(f"Videos with subtitles: {stats['videos']}")
+    print(f"Subtitle files created: {len(subtitle_files)}")
+    print(f"Failed files/links: {stats['failed']}")
+    print(f"Skipped files: {stats['skipped']}")
     print("==================================")
 
-    if not output_files:
-
-        print(
-            "[ERROR] No MP4 files were created. "
-            "Check the detection/conversion details above."
-        )
-
+    if not subtitle_files:
+        print("[ERROR] No subtitle files were created.")
         sys.exit(1)
 
-    print("\n[SUCCESS] Processing completed")
-
+    print("[SUCCESS] Subtitle generation completed")
     print(f"Output folder: {OUTPUT_DIR}")
 
 
 if __name__ == "__main__":
-
     main()
