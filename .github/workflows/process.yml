@@ -1,39 +1,38 @@
 name: ZIP to MP4 Processor
 
 on:
-workflow_dispatch:
-inputs:
-download_url:
-description: "ZIP Download URL"
-required: true
-type: string
+  workflow_dispatch:
+    inputs:
+      download_url:
+        description: "ZIP Download URL"
+        required: true
+        type: string
 
 permissions:
-contents: read
+  contents: read
 
 jobs:
-process:
-runs-on: ubuntu-latest
+  process:
+    runs-on: ubuntu-latest
 
-steps:
-  - name: Checkout Repository
-    uses: actions/checkout@v4
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
 
-  - name: Setup Python
-    uses: actions/setup-python@v5
-    with:
-      python-version: "3.12"
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-  - name: Process ZIP
-    run: |
-      python main.py "$DOWNLOAD_URL"
-    env:
-      DOWNLOAD_URL: ${{ inputs.download_url }}
+      - name: Process ZIP
+        run: python main.py "$DOWNLOAD_URL"
+        env:
+          DOWNLOAD_URL: ${{ inputs.download_url }}
 
-  - name: Upload MP4 Files
-    uses: actions/upload-artifact@v4
-    with:
-      name: Processed-Videos
-      path: processed_videos/*.mp4
-      if-no-files-found: error
-      retention-days: 7
+      - name: Upload MP4 Files
+        uses: actions/upload-artifact@v4
+        with:
+          name: Processed-Videos
+          path: processed_videos/*.mp4
+          if-no-files-found: error
+          retention-days: 7
