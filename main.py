@@ -9,268 +9,234 @@ from pathlib import Path
 from urllib.parse import urlparse, unquote
 from email.message import Message
 
+
 OUTPUT_DIR = Path("processed_videos")
 
+
 def detect_episode(filename):
+    patterns = [
+        r"(?<![A-Za-z0-9])S(\d{1,3})[ ._-]*E(\d{1,3})(?!\d)",
+        r"\bSeason[ ._-]*(\d{1,3})\D+Episode[ ._-]*(\d{1,3})\b"
+    ]
 
-patterns = [
-    r"(?<![A-Za-z0-9])S(\d{1,3})[ ._-]*E(\d{1,3})(?!\d)",
-    r"\bSeason[ ._-]*(\d{1,3})\D+Episode[ ._-]*(\d{1,3})\b"
-]
+    for pattern in patterns:
+        match = re.search(pattern, filename, re.IGNORECASE)
 
-for pattern in patterns:
+        if match:
+            season = int(match.group(1))
+            episode = int(match.group(2))
 
-    match = re.search(
-        pattern,
-        filename,
-        re.IGNORECASE
-    )
+            return f"S{season:02d}E{episode:02d}"
 
-    if match:
+    return None
 
-        season = int(match.group(1))
-        episode = int(match.group(2))
-
-        return f"S{season:02d}E{episode:02d}"
-
-return None
 
 def download_file(url, destination):
+    parsed = urlparse(url)
 
-parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Only HTTP/HTTPS URLs are supported.")
 
-if parsed.scheme not in ("http", "https"):
-    raise ValueError("Only HTTP/HTTPS URLs are supported.")
+    print(f"\n[DOWNLOAD] {url}")
 
-print(f"\n[DOWNLOAD] {url}")
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0"}
+    )
 
-request = urllib.request.Request(
-    url,
-    headers={"User-Agent": "Mozilla/5.0"}
-)
+    with urllib.request.urlopen(request, timeout=120) as response:
+        content_type = response.headers.get(
+            "Content-Type", ""
+        ).lower()
 
-with urllib.request.urlopen(request, timeout=120) as response:
-
-    headers = response.headers
-
-    content_type = headers.get("Content-Type", "").lower()
-
-    disposition = headers.get("Content-Disposition", "")
-
-    message = Message()
-    message["Content-Disposition"] = disposition
-
-    filename = message.get_filename()
-
-    if filename:
-        original_name = unquote(filename)
-    else:
-        original_name = Path(
-            unquote(urlparse(response.geturl()).path)
-        ).name
-
-    with open(destination, "wb") as output:
-
-        shutil.copyfileobj(
-            response,
-            output,
-            length=1024 * 1024
+        disposition = response.headers.get(
+            "Content-Disposition", ""
         )
 
-print("[DOWNLOAD] Completed!")
+        message = Message()
+        message["Content-Disposition"] = disposition
 
-return original_name, content_type
+        filename = message.get_filename()
+
+        if filename:
+            original_name = unquote(filename)
+        else:
+            original_name = Path(
+                unquote(urlparse(response.geturl()).path)
+            ).name
+
+        with open(destination, "wb") as output:
+            shutil.copyfileobj(
+                response,
+                output,
+                length=1024 * 1024
+            )
+
+    print("[DOWNLOAD] Completed!")
+
+    return original_name, content_type
+
 
 def unique_filename(episode, used_names):
+    filename = episode + ".mp4"
+    counter = 2
 
-filename = episode + ".mp4"
-counter = 2
+    while filename.lower() in used_names:
+        filename = f"{episode}_{counter}.mp4"
+        counter += 1
 
-while filename.lower() in used_names:
+    used_names.add(filename.lower())
 
-    filename = f"{episode}_{counter}.mp4"
-    counter += 1
+    return filename
 
-used_names.add(filename.lower())
-
-return filename
 
 def save_video(source, original_name, used_names):
+    episode = detect_episode(original_name)
 
-episode = detect_episode(original_name)
+    if not episode:
+        print(f"[SKIP] Season/Episode not found: {original_name}")
+        return False
 
-if not episode:
+    new_name = unique_filename(episode, used_names)
+    destination = OUTPUT_DIR / new_name
 
-    print(f"[SKIP] Season/Episode not found: {original_name}")
-    return False
+    print(f"[RENAME] {original_name} -> {new_name}")
 
-new_name = unique_filename(episode, used_names)
+    shutil.copyfile(source, destination)
 
-destination = OUTPUT_DIR / new_name
+    return True
 
-print(f"[RENAME] {original_name} -> {new_name}")
-
-shutil.copyfile(source, destination)
-
-return True
 
 def process_zip(zip_path, used_names):
+    if not zipfile.is_zipfile(zip_path):
+        return False
 
-if not zipfile.is_zipfile(zip_path):
+    print("[TYPE] ZIP Archive detected")
 
-    return False
+    with zipfile.ZipFile(zip_path, "r") as archive:
+        for info in archive.infolist():
 
-print("[TYPE] ZIP Archive detected")
+            if info.is_dir():
+                continue
 
-with zipfile.ZipFile(zip_path, "r") as archive:
+            filename = info.filename.replace("\\", "/")
+            original_name = Path(filename).name
 
-    for info in archive.infolist():
+            if not original_name.lower().endswith(".mp4"):
+                continue
 
-        if info.is_dir():
-            continue
-
-        filename = info.filename.replace("\\", "/")
-
-        if not filename.lower().endswith(".mp4"):
-            continue
-
-        with archive.open(info, "r") as source:
-
-            episode = detect_episode(Path(filename).name)
+            episode = detect_episode(original_name)
 
             if not episode:
-
-                print(f"[SKIP] {filename}")
+                print(f"[SKIP] {original_name}")
                 continue
 
-            new_name = unique_filename(
-                episode,
-                used_names
-            )
-
+            new_name = unique_filename(episode, used_names)
             destination = OUTPUT_DIR / new_name
 
-            print(f"[RENAME] {filename} -> {new_name}")
+            print(f"[RENAME] {original_name} -> {new_name}")
 
-            with open(destination, "wb") as output:
+            with archive.open(info, "r") as source:
+                with open(destination, "wb") as output:
+                    shutil.copyfileobj(
+                        source,
+                        output,
+                        length=1024 * 1024
+                    )
 
-                shutil.copyfileobj(
-                    source,
-                    output,
-                    length=1024 * 1024
-                )
+    return True
 
-return True
 
 def is_mp4(path, filename, content_type):
-
-if filename.lower().endswith(".mp4"):
-    return True
-
-if "video/mp4" in content_type:
-    return True
-
-with open(path, "rb") as file:
-
-    file.seek(4)
-
-    if file.read(4) == b"ftyp":
+    if filename.lower().endswith(".mp4"):
         return True
 
-return False
+    if "video/mp4" in content_type:
+        return True
+
+    with open(path, "rb") as file:
+        file.seek(4)
+        return file.read(4) == b"ftyp"
+
 
 def main():
+    if len(sys.argv) < 2:
+        print("Usage: python main.py <URL1> <URL2>")
+        sys.exit(1)
 
-if len(sys.argv) < 2:
+    urls = []
 
-    print("Usage: python main.py <URL1> <URL2> ...")
-    sys.exit(1)
+    for argument in sys.argv[1:]:
+        for line in argument.splitlines():
+            line = line.strip()
 
-urls = []
+            if line:
+                urls.append(line)
 
-for argument in sys.argv[1:]:
+    if not urls:
+        print("[ERROR] No URLs provided.")
+        sys.exit(1)
 
-    for line in argument.splitlines():
+    if OUTPUT_DIR.exists():
+        shutil.rmtree(OUTPUT_DIR)
 
-        line = line.strip()
+    OUTPUT_DIR.mkdir(parents=True)
 
-        if line:
-            urls.append(line)
+    used_names = set()
+    failed = 0
 
-if not urls:
+    with tempfile.TemporaryDirectory() as temp:
+        for index, url in enumerate(urls, 1):
 
-    print("[ERROR] No URLs provided.")
-    sys.exit(1)
+            print(f"\n========== LINK {index}/{len(urls)} ==========")
 
-if OUTPUT_DIR.exists():
-    shutil.rmtree(OUTPUT_DIR)
+            try:
+                downloaded = Path(temp) / f"download_{index}"
 
-OUTPUT_DIR.mkdir(parents=True)
+                filename, content_type = download_file(
+                    url,
+                    downloaded
+                )
 
-used_names = set()
+                if process_zip(downloaded, used_names):
+                    print("[SUCCESS] ZIP processed")
+                    continue
 
-processed = 0
-failed = 0
+                if is_mp4(downloaded, filename, content_type):
 
-with tempfile.TemporaryDirectory() as temp:
+                    print("[TYPE] MP4 Video detected")
 
-    for index, url in enumerate(urls, 1):
+                    if not save_video(
+                        downloaded,
+                        filename,
+                        used_names
+                    ):
+                        failed += 1
 
-        print(f"\n========== LINK {index}/{len(urls)} ==========")
+                    continue
 
-        try:
+                print("[SKIP] Unsupported file type")
+                failed += 1
 
-            downloaded = Path(temp) / f"download_{index}"
+            except Exception as error:
+                print(f"[ERROR] {error}")
+                failed += 1
 
-            filename, content_type = download_file(
-                url,
-                downloaded
-            )
+    processed = len(list(OUTPUT_DIR.glob("*.mp4")))
 
-            if process_zip(downloaded, used_names):
+    print("\n========== FINAL REPORT ==========")
+    print(f"Total URLs: {len(urls)}")
+    print(f"MP4 Videos: {processed}")
+    print(f"Failed/Skipped Links: {failed}")
+    print("==================================")
 
-                print("[SUCCESS] ZIP processed")
-                continue
+    if processed == 0:
+        print("[ERROR] No valid MP4 videos found.")
+        sys.exit(1)
 
-            if is_mp4(downloaded, filename, content_type):
+    print("\n[SUCCESS] Processing completed!")
+    print(f"Output: {OUTPUT_DIR}")
 
-                print("[TYPE] MP4 Video detected")
 
-                if save_video(
-                    downloaded,
-                    filename,
-                    used_names
-                ):
-                    processed += 1
-
-                continue
-
-            print("[SKIP] Unsupported file type")
-            failed += 1
-
-        except Exception as error:
-
-            print(f"[ERROR] {error}")
-            failed += 1
-
-processed = len(list(OUTPUT_DIR.glob("*.mp4")))
-
-print("\n========== FINAL REPORT ==========")
-
-print(f"Total URLs: {len(urls)}")
-print(f"MP4 Videos: {processed}")
-print(f"Failed/Skipped Links: {failed}")
-
-print("==================================")
-
-if processed == 0:
-
-    print("[ERROR] No valid MP4 videos found.")
-    sys.exit(1)
-
-print("\n[SUCCESS] Processing completed!")
-print(f"Output: {OUTPUT_DIR}")
-
-if name == "main":
-
-main()
+if __name__ == "__main__":
+    main()
