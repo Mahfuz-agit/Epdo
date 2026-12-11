@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       download_url:
-        description: "ZIP Download URL"
+        description: "Download URLs (one URL per line)"
         required: true
         type: string
 
@@ -24,7 +24,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Process ZIP
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+          echo "Checking FFmpeg..."
+          ffmpeg -version
+          ffprobe -version
+
+      - name: Verify Video Tools
+        run: |
+          command -v ffmpeg
+          command -v ffprobe
+
+      - name: Process Videos
         run: python main.py "$DOWNLOAD_URL"
         env:
           DOWNLOAD_URL: ${{ inputs.download_url }}
