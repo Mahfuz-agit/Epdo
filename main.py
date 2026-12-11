@@ -1,17 +1,19 @@
+import json
 import re
-import sys
 import shutil
-import zipfile
+import subprocess
+import sys
 import tempfile
 import urllib.request
-import subprocess
+import zipfile
 
-from pathlib import Path, PurePosixPath
-from urllib.parse import urlparse, parse_qs, unquote
 from email.message import Message
+from pathlib import Path, PurePosixPath
+from urllib.parse import parse_qs, unquote, urlparse
 
 
 OUTPUT_DIR = Path("processed_videos")
+MAX_NESTED_ZIP_DEPTH = 4
 
 
 # =====================================
@@ -20,17 +22,21 @@ OUTPUT_DIR = Path("processed_videos")
 
 def detect_episode(filename):
 
+    text = str(filename).replace("\\", "/")
+
     patterns = [
         r"(?<![A-Za-z0-9])S(\d{1,3})[ ._-]*E(\d{1,3})(?!\d)",
-
         r"\bSeason[ ._-]*(\d{1,3})\D+Episode[ ._-]*(\d{1,3})\b",
-
-        r"(?<!\d)(\d{1,3})x(\d{1,3})(?!\d)"
+        r"(?<!\d)(\d{1,3})x(\d{1,3})(?!\d)",
     ]
 
     for pattern in patterns:
 
-        match = re.search(pattern, filename, re.IGNORECASE)
+        match = re.search(
+            pattern,
+            text,
+            re.IGNORECASE
+        )
 
         if match:
 
@@ -75,17 +81,15 @@ def get_download_filename(response):
 
         if filename:
 
-            return unquote(
-                filename.replace("\\", "/").split("/")[-1]
-            )
+            filename = unquote(filename).replace("\\", "/")
 
-    return (
-        Path(
-            unquote(
-                urlparse(response.geturl()).path
-            )
-        ).name or "downloaded_file.bin"
-    )
+            return PurePosixPath(filename).name
+
+    url_name = PurePosixPath(
+        unquote(urlparse(response.geturl()).path)
+    ).name
+
+    return url_name or "downloaded_file.bin"
 
 
 # =====================================
@@ -96,16 +100,18 @@ def download_file(url, destination):
 
     parsed = urlparse(url)
 
-    if parsed.scheme not in ("http", "https"):
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
 
-        raise ValueError("Invalid download URL")
+        raise ValueError(
+            "Invalid URL: only full HTTP/HTTPS links are supported"
+        )
 
     print(f"\n[DOWNLOAD] {url.split('?')[0]}")
 
     request = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0"
+            "User-Agent": "Mozilla/5.0 (compatible; Epdo/1.0)"
         }
     )
 
@@ -115,6 +121,10 @@ def download_file(url, destination):
     ) as response:
 
         filename = get_download_filename(response)
+
+        content_type = response.headers.get(
+            "Content-Type", ""
+        )
 
         with open(destination, "wb") as output:
 
@@ -126,27 +136,51 @@ def download_file(url, destination):
 
     if not destination.exists() or destination.stat().st_size == 0:
 
-        raise ValueError("Downloaded file is empty")
+        raise ValueError("Download returned an empty file")
 
     print(f"[DOWNLOAD] Completed: {filename}")
+
+    print(f"[DOWNLOAD] Content-Type: {content_type or 'unknown'}")
+
+    print(f"[DOWNLOAD] Size: {destination.stat().st_size:,} bytes")
 
     return filename
 
 
 # =====================================
-# VIDEO DETECTION ENGINE
+# ADVANCED VIDEO DETECTION ENGINE
 # =====================================
 
 def is_video_file(path):
 
+    path = Path(path)
+
+    if not path.is_file() or path.stat().st_size == 0:
+
+        print("[DETECT] File is missing or empty")
+
+        return False
+
+    ffprobe = shutil.which("ffprobe")
+    ffmpeg = shutil.which("ffmpeg")
+
+    if not ffprobe or not ffmpeg:
+
+        raise RuntimeError(
+            "FFmpeg/FFprobe is not installed. Check process.yml."
+        )
+
     command = [
-        "ffprobe",
+        ffprobe,
         "-v", "error",
-        "-select_streams", "v:0",
+        "-probesize", "100M",
+        "-analyzeduration", "100M",
         "-show_entries", "stream=codec_type",
-        "-of", "csv=p=0",
+        "-of", "json",
         str(path)
     ]
+
+    probe_error = ""
 
     try:
 
@@ -154,17 +188,79 @@ def is_video_file(path):
             command,
             capture_output=True,
             text=True,
-            timeout=90
+            timeout=180
         )
 
-        return (
-            result.returncode == 0
-            and "video" in result.stdout.lower().split()
+        probe_error = result.stderr.strip()
+
+        if result.stdout.strip():
+
+            data = json.loads(result.stdout)
+
+            streams = data.get("streams", [])
+
+            if any(
+                stream.get("codec_type") == "video"
+                for stream in streams
+            ):
+
+                print("[DETECT] FFprobe found a video stream")
+
+                return True
+
+    except subprocess.TimeoutExpired:
+
+        probe_error = "FFprobe timed out"
+
+    except json.JSONDecodeError:
+
+        probe_error = "FFprobe returned unreadable stream information"
+
+    # Fallback video detection using FFmpeg
+
+    fallback_command = [
+        ffmpeg,
+        "-hide_banner",
+        "-v", "error",
+        "-i", str(path),
+        "-map", "0:v:0",
+        "-frames:v", "1",
+        "-f", "null",
+        "-"
+    ]
+
+    try:
+
+        fallback = subprocess.run(
+            fallback_command,
+            capture_output=True,
+            text=True,
+            timeout=180
         )
 
-    except (subprocess.TimeoutExpired, FileNotFoundError):
+        if fallback.returncode == 0:
 
-        return False
+            print("[DETECT] FFmpeg successfully decoded a video frame")
+
+            return True
+
+        fallback_error = fallback.stderr.strip()
+
+    except subprocess.TimeoutExpired:
+
+        fallback_error = "FFmpeg video check timed out"
+
+    if probe_error:
+
+        print(f"[FFPROBE DETAILS] {probe_error[-1200:]}")
+
+    if fallback_error:
+
+        print(f"[FFMPEG DETAILS] {fallback_error[-1200:]}")
+
+    print("[DETECT] No readable video stream found")
+
+    return False
 
 
 # =====================================
@@ -196,7 +292,7 @@ def convert_video(source, original_name, used_names):
 
     if not is_video_file(source):
 
-        print(f"[SKIP] Not a video: {original_name}")
+        print(f"[SKIP] Not a readable video: {original_name}")
 
         return False
 
@@ -204,9 +300,17 @@ def convert_video(source, original_name, used_names):
 
     if not episode:
 
-        print(f"[SKIP] S/E not found: {original_name}")
+        print(
+            f"[SKIP] Video found, but Season/Episode number was not found: {original_name}"
+        )
 
         return False
+
+    ffmpeg = shutil.which("ffmpeg")
+
+    if not ffmpeg:
+
+        raise RuntimeError("FFmpeg executable not found")
 
     output_name = make_output_name(
         episode,
@@ -215,12 +319,10 @@ def convert_video(source, original_name, used_names):
 
     output_path = OUTPUT_DIR / output_name
 
-    print(
-        f"[CONVERT] {original_name} -> {output_name}"
-    )
+    print(f"[CONVERT] {original_name} -> {output_name}")
 
     command = [
-        "ffmpeg",
+        ffmpeg,
         "-hide_banner",
         "-loglevel", "error",
         "-y",
@@ -229,6 +331,9 @@ def convert_video(source, original_name, used_names):
 
         "-map", "0:v:0",
         "-map", "0:a?",
+
+        "-sn",
+        "-dn",
 
         "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
 
@@ -239,6 +344,9 @@ def convert_video(source, original_name, used_names):
 
         "-c:a", "aac",
         "-b:a", "160k",
+
+        "-map_metadata", "-1",
+        "-map_chapters", "-1",
 
         "-movflags", "+faststart",
 
@@ -260,18 +368,26 @@ def convert_video(source, original_name, used_names):
             or output_path.stat().st_size == 0
         ):
 
-            raise RuntimeError(
-                (result.stderr or "FFmpeg failed")[-2500:]
-            )
+            details = (
+                result.stderr or "FFmpeg failed without an error message"
+            )[-3000:]
 
-        print(f"[SUCCESS] {output_name}")
+            raise RuntimeError(details)
+
+        print(
+            f"[SUCCESS] Created {output_name} "
+            f"({output_path.stat().st_size:,} bytes)"
+        )
 
         return True
 
     except Exception:
 
         if output_path.exists():
+
             output_path.unlink()
+
+        used_names.discard(output_name.lower())
 
         raise
 
@@ -280,101 +396,121 @@ def convert_video(source, original_name, used_names):
 # ZIP PROCESSING ENGINE
 # =====================================
 
-def process_zip(zip_path, used_names, temp_dir):
+def process_zip(
+    zip_path,
+    used_names,
+    temp_dir,
+    depth=0
+):
 
     if not zipfile.is_zipfile(zip_path):
 
         return False
 
-    print("[TYPE] ZIP Archive Detected")
+    if depth > MAX_NESTED_ZIP_DEPTH:
 
-    video_count = 0
+        print("[SKIP] Nested ZIP depth limit reached")
 
-    with zipfile.ZipFile(zip_path, "r") as archive:
+        return True
 
-        for index, info in enumerate(
-            archive.infolist(),
-            start=1
-        ):
+    print(f"[TYPE] ZIP archive detected (level {depth + 1})")
 
-            if info.is_dir():
-                continue
+    try:
 
-            original_name = PurePosixPath(
-                info.filename.replace("\\", "/")
-            ).name
+        with zipfile.ZipFile(zip_path, "r") as archive:
 
-            if not original_name:
-                continue
+            for index, info in enumerate(
+                archive.infolist(),
+                start=1
+            ):
 
-            suffix = Path(original_name).suffix[:12]
+                if info.is_dir():
 
-            member_path = (
-                Path(temp_dir) /
-                f"zip_member_{index}{suffix}"
-            )
+                    continue
 
-            try:
+                member_name = info.filename.replace("\\", "/")
 
-                with archive.open(info, "r") as source:
+                suffix = Path(
+                    PurePosixPath(member_name).name
+                ).suffix[:16]
 
-                    with open(member_path, "wb") as target:
+                temp_file = tempfile.NamedTemporaryFile(
+                    prefix=f"epdo_member_{depth}_{index}_",
+                    suffix=suffix,
+                    dir=temp_dir,
+                    delete=False
+                )
 
-                        shutil.copyfileobj(
-                            source,
-                            target,
-                            length=1024 * 1024
-                        )
+                member_path = Path(temp_file.name)
+
+                temp_file.close()
 
                 try:
 
-                    # Full archive path also helps detect Season/Episode.
+                    with archive.open(info, "r") as source:
 
-                    if convert_video(
+                        with open(member_path, "wb") as target:
+
+                            shutil.copyfileobj(
+                                source,
+                                target,
+                                length=1024 * 1024
+                            )
+
+                    # Detect nested ZIP
+
+                    if process_zip(
                         member_path,
-                        info.filename,
-                        used_names
+                        used_names,
+                        temp_dir,
+                        depth + 1
                     ):
 
-                        video_count += 1
+                        continue
+
+                    # Process video
+
+                    convert_video(
+                        member_path,
+                        member_name,
+                        used_names
+                    )
+
+                except (
+                    RuntimeError,
+                    OSError,
+                    zipfile.BadZipFile,
+                    NotImplementedError
+                ) as error:
+
+                    print(
+                        f"[SKIP] {member_name}: {error}"
+                    )
 
                 finally:
 
                     if member_path.exists():
+
                         member_path.unlink()
 
-            except (
-                zipfile.BadZipFile,
-                RuntimeError,
-                OSError
-            ) as error:
+    except zipfile.BadZipFile as error:
 
-                print(
-                    f"[SKIP] {original_name}: {error}"
-                )
+        print(f"[ERROR] Could not read ZIP archive: {error}")
 
-    print(
-        f"[ZIP] Converted videos: {video_count}"
-    )
+        return False
 
     return True
 
 
 # =====================================
-# MAIN PROCESSING ENGINE
+# URL PARSER
 # =====================================
 
-def main():
-
-    if len(sys.argv) < 2:
-
-        print("No download URLs provided")
-
-        sys.exit(1)
+def parse_urls(arguments):
 
     urls = []
 
-    for argument in sys.argv[1:]:
+    for argument in arguments:
 
         for line in argument.splitlines():
 
@@ -384,9 +520,20 @@ def main():
 
                 urls.append(line)
 
+    return urls
+
+
+# =====================================
+# MAIN PROCESSING ENGINE
+# =====================================
+
+def main():
+
+    urls = parse_urls(sys.argv[1:])
+
     if not urls:
 
-        print("[ERROR] Empty URL list")
+        print("[ERROR] No download URLs provided")
 
         sys.exit(1)
 
@@ -404,7 +551,7 @@ def main():
         prefix="epdo_"
     ) as temp:
 
-        temp_path = Path(temp)
+        temp_dir = Path(temp)
 
         for index, url in enumerate(urls, start=1):
 
@@ -412,7 +559,7 @@ def main():
                 f"\n========== LINK {index}/{len(urls)} =========="
             )
 
-            downloaded = temp_path / f"download_{index}.bin"
+            downloaded = temp_dir / f"download_{index}.bin"
 
             try:
 
@@ -426,26 +573,20 @@ def main():
                 if process_zip(
                     downloaded,
                     used_names,
-                    temp_path
+                    temp_dir
                 ):
 
                     continue
 
                 # Direct Video Detection + Conversion
 
-                if convert_video(
+                if not convert_video(
                     downloaded,
                     filename,
                     used_names
                 ):
 
-                    continue
-
-                print(
-                    f"[SKIP] Unsupported file: {filename}"
-                )
-
-                failed_links += 1
+                    failed_links += 1
 
             except Exception as error:
 
@@ -455,7 +596,7 @@ def main():
 
                 failed_links += 1
 
-    output_files = list(
+    output_files = sorted(
         OUTPUT_DIR.glob("*.mp4")
     )
 
@@ -465,19 +606,22 @@ def main():
 
     print(f"MP4 Created: {len(output_files)}")
 
-    print(f"Failed/Skipped: {failed_links}")
+    print(f"Failed/Skipped links or files: {failed_links}")
 
     print("==================================")
 
     if not output_files:
 
-        print("[ERROR] No MP4 files created")
+        print(
+            "[ERROR] No MP4 files were created. "
+            "Check the detection/conversion details above."
+        )
 
         sys.exit(1)
 
-    print("\n[SUCCESS] Processing Completed!")
+    print("\n[SUCCESS] Processing completed")
 
-    print(f"Output: {OUTPUT_DIR}")
+    print(f"Output folder: {OUTPUT_DIR}")
 
 
 if __name__ == "__main__":
